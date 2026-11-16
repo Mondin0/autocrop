@@ -409,6 +409,11 @@ def select_target(
     bodies and the bodies of two rows that occlude each other stay together.
     The rule is purely geometric, so isolated or other-scale detections are
     excluded while a detection that really overlaps the team is kept.
+    An unrelated individual can win if it scores at least 0.10 higher, is
+    sharper and has at least the area of the largest group member. A person
+    below the group also wins if its area is at least 1.7 times the largest
+    member and it retains at least half the strongest member's focus. These
+    heuristics cannot establish photographic intent; visual validation matters.
 
     Otherwise candidates whose area is below 15% of the largest are discarded
     before focus normalisation and score zero. The remaining ones combine
@@ -434,7 +439,25 @@ def select_target(
     if formations:
         main = max(formations, key=lambda indexes: (
             len(indexes), sum(_area(checked[index]) for index in indexes)))
-        return _envelope_with_related(checked, main), "group"
+        envelope = _envelope_with_related(checked, main)
+        members = [index for index, box in enumerate(checked)
+                   if envelope[0] <= box[0] and envelope[1] <= box[1]
+                   and envelope[2] >= box[2] and envelope[3] >= box[3]]
+        scores, focus_scores = _selection_scores(image, checked)
+        outsiders = [index for index in range(len(checked)) if index not in members]
+        if outsiders:
+            winner = max(outsiders, key=lambda index: scores[index])
+            strongest_member = max(members, key=lambda index: scores[index])
+            if (scores[winner] - scores[strongest_member] >= _AMBIGUITY_MARGIN
+                    and focus_scores[winner] > focus_scores[strongest_member]
+                    and _area(checked[winner]) >= max(_area(checked[i]) for i in members)):
+                return checked[winner], "individual"
+            largest = max(outsiders, key=lambda index: _area(checked[index]))
+            if (_area(checked[largest]) >= 1.7 * max(_area(checked[i]) for i in members)
+                    and focus_scores[largest] >= 0.5 * focus_scores[strongest_member]
+                    and checked[largest][1] >= envelope[3]):
+                return checked[largest], "individual"
+        return envelope, "group"
     scores, focus_scores = _selection_scores(image, checked)
     ranked = sorted(range(len(checked)), key=lambda index: (-scores[index], index))
     winning, runner_up = ranked[0], ranked[1]

@@ -162,6 +162,18 @@ def _execute(
         shutil.copy2(image_path, review_dir / name)
         return ("review", "no_valid_crop",
                 {"boxes": list(boxes), "subject": subject, "crop": None})
+    # ponytail: small or undetected people can still be cut; improve only with
+    # independently labelled, diverse events rather than guessing intent.
+    subject_area = (subject[2] - subject[0]) * (subject[3] - subject[1])
+    for left, top, right, bottom in boxes:
+        if ((right - left) * (bottom - top) >= 0.15 * subject_area
+                and left < crop[2] and right > crop[0]
+                and top < crop[3] and bottom > crop[1]
+                and (left < crop[0] or top < crop[1]
+                     or right > crop[2] or bottom > crop[3])):
+            shutil.copy2(image_path, review_dir / name)
+            return ("review", "partial_person",
+                    {"boxes": list(boxes), "subject": subject, "crop": crop})
     destination = output_dir / name
     image.crop(crop).save(destination, format="JPEG", quality=95)
     return ("saved", str(destination),

@@ -34,6 +34,8 @@ Un fotógrafo levanta Docker Compose en su computadora Linux, abre una página l
 
 13. [Fotos finales y reporte en el ZIP](13-originales-y-reporte/plan.md): conservar cada foto una sola vez con su nombre original (recortada si tuvo éxito, original si quedó en revisión) y agregar un reporte HTML.
 
+14. [Corrección de recortes de acción](14-recortes-accion/plan.md): completada con alcance conservador parcial y limitaciones documentadas.
+
 ## Ruta de cierre propuesta el 2026-10-14
 
 Actualización 2026-11-02: las etapas V2-01–V2-13 están completadas según sus registros y V2 queda cerrada para nuevas funcionalidades; solo se aceptan fixes. El alcance sigue siendo la demo privada local, no un servicio público. La publicación remota con acceso Zero Trust y la bandeja de ZIPs se consideran para V3.

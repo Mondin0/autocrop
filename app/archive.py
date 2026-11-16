@@ -121,6 +121,8 @@ def _build_report(
         "<li><code>no_person</code>: no se detectó ninguna persona.</li>"
         "<li><code>ambiguous_subject</code>: no se pudo elegir con seguridad "
         "a quién encuadrar.</li>"
+        "<li><code>partial_person</code>: el recorte cortaría parcialmente "
+        "a una persona detectada de tamaño relevante.</li>"
         "<li><code>no_valid_crop</code>: no se pudo generar un recorte válido.</li>"
         "</ul><p>Las fotos en revisión conservan su original sin modificar.</p>"
         "</section>\n"
