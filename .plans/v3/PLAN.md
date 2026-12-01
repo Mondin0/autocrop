@@ -42,6 +42,9 @@ los errores ni se presupone que haya pelota o una única persona importante.
 
 1. [Evaluación local de Qwen](01-evaluacion-qwen/plan.md): comprobar
    viabilidad y comparar ejemplos etiquetados; no integrar al flujo productivo.
+2. [Validación visual local con Ollama (`lfm3-vl`)](02-validacion-ollama-lfm3/plan.md):
+   servicio `ollama` con descarga automática en `compose.yaml` y validación
+   síncrona fail-safe post-recorte en el flujo de Autocrop.
 
 La integración es una decisión posterior, no una etapa ya aprobada. Se
 definirá su contrato cuando el usuario lo solicite y tras examinar la evidencia.

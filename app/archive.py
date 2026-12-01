@@ -124,6 +124,12 @@ def _build_report(
         "<li><code>partial_person</code>: el recorte cortaría parcialmente "
         "a una persona detectada de tamaño relevante.</li>"
         "<li><code>no_valid_crop</code>: no se pudo generar un recorte válido.</li>"
+        "<li><code>vlm_rejected</code>: el evaluador visual local señaló un "
+        "problema en el recorte.</li>"
+        "<li><code>vlm_uncertain</code>: el evaluador visual local no pudo "
+        "confirmar que el recorte sea seguro.</li>"
+        "<li><code>vlm_unavailable</code>: el evaluador visual local no estuvo "
+        "disponible o devolvió una respuesta inválida.</li>"
         "</ul><p>Las fotos en revisión conservan su original sin modificar.</p>"
         "</section>\n"
         "<table>\n<thead>\n<tr><th>Foto</th><th>Motivo</th>"
@@ -141,10 +147,16 @@ def process_archive(
     ratio: tuple[int, int] | None = None,
     margin: float = 0.15,
     on_progress: Callable[[dict[str, int | str | None]], None] | None = None,
+    validator: object | None = None,
 ) -> dict[str, int]:
     """Process a ZIP of JPEGs into a ZIP of ``process_folder()`` output."""
     if on_progress is not None and not callable(on_progress):
         raise ValueError(f"on_progress must be callable: {on_progress!r}")
+    if validator is not None and not callable(
+        getattr(validator, "validate_crop", None)
+    ):
+        raise ValueError(
+            f"validator has no validate_crop method: {validator!r}")
     if not isinstance(input_zip, pathlib.Path):
         raise ValueError(f"input_zip must be a pathlib.Path: {input_zip!r}")
     if not isinstance(output_zip, pathlib.Path):
@@ -223,7 +235,8 @@ def process_archive(
                 on_progress({"current": None, "processed": 0, "total": total,
                              "saved": 0, "review": 0})
             summary = process_folder(
-                in_dir, out_dir, detector, ratio, margin, on_progress)
+                in_dir, out_dir, detector, ratio, margin, on_progress,
+                validator=validator)
 
             photo_names = sorted(info.filename for info in candidates)
             entries: dict[str, pathlib.Path | bytes] = {}

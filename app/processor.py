@@ -65,6 +65,24 @@ def _check_detector(detector: object) -> None:
         raise ValueError(f"detector has no detect_people method: {detector!r}")
 
 
+def _check_validator(validator: object | None) -> None:
+    if validator is not None and not callable(
+        getattr(validator, "validate_crop", None)
+    ):
+        raise ValueError(
+            f"validator has no validate_crop method: {validator!r}")
+
+
+def _format_vlm_reason(verdict: str, reason: str) -> str:
+    codes = {
+        "revision": "vlm_rejected",
+        "incierto": "vlm_uncertain",
+    }
+    code = codes.get(verdict, "vlm_unavailable")
+    clean = " ".join(str(reason or "").split())
+    return f"{code}: {clean}" if clean else code
+
+
 def _check_dir_pair(*paths: pathlib.Path) -> None:
     for path in paths:
         if not isinstance(path, pathlib.Path):
@@ -134,6 +152,7 @@ def _execute(
     detector: object,
     ratio: tuple[int, int] | None,
     margin: float,
+    validator: object | None = None,
 ) -> tuple[str, str, dict]:
     """Run the full pipeline for one file; return (status, detail, info)."""
     name = image_path.name
@@ -174,8 +193,18 @@ def _execute(
             shutil.copy2(image_path, review_dir / name)
             return ("review", "partial_person",
                     {"boxes": list(boxes), "subject": subject, "crop": crop})
+    cropped = image.crop(crop)
+    if validator is not None:
+        try:
+            verdict, vlm_reason = validator.validate_crop(image, cropped)  # type: ignore[union-attr]
+        except Exception:
+            verdict, vlm_reason = ("unavailable", "")
+        if verdict != "aceptable":
+            shutil.copy2(image_path, review_dir / name)
+            return ("review", _format_vlm_reason(verdict, vlm_reason),
+                    {"boxes": list(boxes), "subject": subject, "crop": crop})
     destination = output_dir / name
-    image.crop(crop).save(destination, format="JPEG", quality=95)
+    cropped.save(destination, format="JPEG", quality=95)
     return ("saved", str(destination),
             {"boxes": list(boxes), "subject": subject, "crop": crop})
 
@@ -187,9 +216,11 @@ def process_image(
     detector: object,
     ratio: tuple[int, int] | None,
     margin: float,
+    validator: object | None = None,
 ) -> tuple[str, str]:
     """Process one image; return ``("saved", path)`` or ``("review", reason)``."""
     _check_detector(detector)
+    _check_validator(validator)
     _check_dir_pair(image_path, output_dir, review_dir)
     _check_ratio(ratio)
     _check_margin(margin)
@@ -198,7 +229,7 @@ def process_image(
     output_dir.mkdir(parents=True, exist_ok=True)
     review_dir.mkdir(parents=True, exist_ok=True)
     status, detail, _info = _execute(
-        image_path, output_dir, review_dir, detector, ratio, margin)
+        image_path, output_dir, review_dir, detector, ratio, margin, validator)
     return (status, detail)
 
 
@@ -209,11 +240,13 @@ def process_folder(
     ratio: tuple[int, int] | None,
     margin: float,
     on_progress: Callable[[dict[str, int | str | None]], None] | None = None,
+    validator: object | None = None,
 ) -> dict[str, int]:
     """Process top-level JPEGs of ``input_dir``; never fail on one bad photo."""
     if on_progress is not None and not callable(on_progress):
         raise ValueError(f"on_progress must be callable: {on_progress!r}")
     _check_detector(detector)
+    _check_validator(validator)
     _check_dir_pair(input_dir, output_dir)
     _check_ratio(ratio)
     _check_margin(margin)
@@ -247,7 +280,7 @@ def process_folder(
         summary["processed"] += 1
         print(f"Processing {entry.name}")
         status, detail, info = _execute(
-            entry, output_dir, review_dir, detector, ratio, margin)
+            entry, output_dir, review_dir, detector, ratio, margin, validator)
         print(f"Detected {len(info['boxes'])} person(s)")
         if info["subject"] is not None:
             print(f"Selected subject bbox: {info['subject']!r}")

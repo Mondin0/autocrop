@@ -117,11 +117,14 @@ def test_f2_parity_with_and_without_callback(tmp_path):
 def test_signatures_compatible():
     sig = inspect.signature(process_archive)
     names = list(sig.parameters.values())
+    # V3-02 agrega validator opcional (default None) manteniendo compatibilidad.
     assert [p.name for p in names] == [
-        "input_zip", "output_zip", "detector", "ratio", "margin", "on_progress"]
+        "input_zip", "output_zip", "detector", "ratio", "margin", "on_progress",
+        "validator"]
     assert names[3].default is None
     assert names[4].default == 0.15
     assert names[5].default is None
+    assert names[6].default is None
     fsig = inspect.signature(process_folder)
     fnames = list(fsig.parameters.values())
     assert [p.name for p in fnames][:5] == [

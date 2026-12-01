@@ -555,7 +555,8 @@ class JobService:
                           "retry", job_id)
 
     def run_next(self, detector: Any = None, ratio: Any = None,
-                 margin: float = 0.15) -> dict[str, Any] | None:
+                 margin: float = 0.15, *,
+                 validator: Any = None) -> dict[str, Any] | None:
         claim = getattr(self.state, "claim", None)
         if claim is None:
             job_id = self.state.dequeue()
@@ -596,8 +597,13 @@ class JobService:
             except Exception as exc:
                 return self._fail(job_id, rec, f"cannot load input: {exc}")
             try:
-                self.process_fn(in_path, out_path, detector, ratio, margin,
-                                on_progress=_on_progress)
+                if validator is None:
+                    self.process_fn(in_path, out_path, detector, ratio, margin,
+                                    on_progress=_on_progress)
+                else:
+                    self.process_fn(in_path, out_path, detector, ratio, margin,
+                                    on_progress=_on_progress,
+                                    validator=validator)
             except Exception as exc:
                 return self._fail(job_id, rec, str(exc) or repr(exc))
             try:

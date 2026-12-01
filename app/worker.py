@@ -16,14 +16,16 @@ from app.cli import build_detector
 from app.jobs import (JobService, PendingClaimsError, RedisStateStore,
                       S3BlobStore)
 from app.runtime import (READY_TIMEOUT_SECONDS, Settings, build_redis_client,
-                         build_s3_client, ensure_bucket, wait_for_ready)
+                         build_s3_client, build_validator, ensure_bucket,
+                         wait_for_ready)
 
 log = logging.getLogger("autocrop.worker")
 
 IDLE_SECONDS = 1.0
 
 
-def pump_once(service: JobService, detector: Any) -> bool:
+def pump_once(service: JobService, detector: Any, *,
+              validator: Any = None) -> bool:
     """Run one queued job; on an empty queue return False.
 
     Every pass attempts expiration cleanup before consuming new work, so
@@ -54,7 +56,10 @@ def pump_once(service: JobService, detector: Any) -> bool:
         if removed:
             log.info("cleaned %d expired job(s)", removed)
     try:
-        done = service.run_next(detector)
+        if validator is None:
+            done = service.run_next(detector)
+        else:
+            done = service.run_next(detector, validator=validator)
     except Exception:
         log.exception("worker pump failed; reconciling claims")
         try:
@@ -86,7 +91,8 @@ def _claims_pending(service: JobService) -> bool:
 
 def main(settings: Settings | None = None, *,
          service: JobService | None = None,
-         detector: Any = None) -> int:
+         detector: Any = None,
+         validator: Any = None) -> int:
     settings = settings or Settings.from_env()
     if service is None:
         redis_client = build_redis_client(settings)
@@ -98,6 +104,8 @@ def main(settings: Settings | None = None, *,
         ensure_bucket(s3_client, settings.s3_bucket)
     if detector is None:
         detector = build_detector()
+    if validator is None:
+        validator = build_validator(settings)
     try:
         missed = service.reconcile()
         if missed:
@@ -106,7 +114,7 @@ def main(settings: Settings | None = None, *,
         log.exception("startup claim reconcile failed; will retry")
     while True:
         try:
-            if not pump_once(service, detector):
+            if not pump_once(service, detector, validator=validator):
                 time.sleep(IDLE_SECONDS)
         except Exception:
             log.exception("worker pump failed; retrying")

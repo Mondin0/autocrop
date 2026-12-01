@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from app.jobs import JobService, RedisStateStore, S3BlobStore
+from app.validator import DEFAULT_MODEL, DEFAULT_TIMEOUT, OllamaValidator
 
 log = logging.getLogger("autocrop.runtime")
 
@@ -29,6 +30,9 @@ class Settings:
     s3_bucket: str = "autocrop"
     s3_access_key: str = "autocrop-local"
     s3_secret_key: str = "autocrop-local-secret-01"
+    ollama_url: str = ""
+    ollama_model: str = DEFAULT_MODEL
+    ollama_timeout: float = DEFAULT_TIMEOUT
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -38,6 +42,8 @@ class Settings:
             return src.get(key, default) or default
 
         defaults = cls()
+        raw_timeout = src.get("AUTOCROP_OLLAMA_TIMEOUT", "").strip()
+        timeout = float(raw_timeout) if raw_timeout else defaults.ollama_timeout
         return cls(
             redis_url=get("AUTOCROP_REDIS_URL", defaults.redis_url),
             s3_endpoint=get("AUTOCROP_S3_ENDPOINT", defaults.s3_endpoint),
@@ -46,7 +52,21 @@ class Settings:
                               defaults.s3_access_key),
             s3_secret_key=get("AUTOCROP_S3_SECRET_KEY",
                               defaults.s3_secret_key),
+            ollama_url=src.get("AUTOCROP_OLLAMA_URL", defaults.ollama_url).strip(),
+            ollama_model=get("AUTOCROP_OLLAMA_MODEL", defaults.ollama_model),
+            ollama_timeout=timeout,
         )
+
+
+def build_validator(settings: Settings) -> OllamaValidator | None:
+    """Return an ``OllamaValidator`` when ``ollama_url`` is configured."""
+    if not settings.ollama_url.strip():
+        return None
+    return OllamaValidator(
+        settings.ollama_url,
+        settings.ollama_model,
+        timeout=settings.ollama_timeout,
+    )
 
 
 def build_redis_client(settings: Settings) -> Any:

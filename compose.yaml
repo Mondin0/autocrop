@@ -64,6 +64,9 @@ services:
       AUTOCROP_S3_BUCKET: "${AUTOCROP_S3_BUCKET:-autocrop}"
       AUTOCROP_S3_ACCESS_KEY: "${AUTOCROP_S3_ACCESS_KEY:-autocrop-local}"
       AUTOCROP_S3_SECRET_KEY: "${AUTOCROP_S3_SECRET_KEY:-autocrop-local-secret-01}"
+      AUTOCROP_OLLAMA_URL: "${AUTOCROP_OLLAMA_URL:-http://ollama:11434}"
+      AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
+      AUTOCROP_OLLAMA_TIMEOUT: "${AUTOCROP_OLLAMA_TIMEOUT:-60}"
     depends_on:
       redis:
         condition: service_healthy
@@ -82,7 +85,7 @@ services:
       MPLCONFIGDIR: /tmp/home/.config/matplotlib
       FRONTEND_API_BASE: "http://api:8000"
     ports:
-      - "127.0.0.1:${AUTOCROP_FRONTEND_PORT:-8080}:8080"
+      - "${AUTOCROP_FRONTEND_PORT:-8080}:8080"
     depends_on:
       api:
         condition: service_started
@@ -116,6 +119,26 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+  ollama:
+    image: ollama/ollama:latest
+    container_name: autocrop-ollama
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+      AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
+    volumes:
+      - ollama-data:/root/.ollama
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ollama serve &
+        pid=$$!
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        if ! ollama show "$${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}" >/dev/null 2>&1; then
+          ollama pull "$${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}" || true
+        fi
+        wait $$pid
 volumes:
   redis-data:
   rustfs-data:
+  ollama-data:
