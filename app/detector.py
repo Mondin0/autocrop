@@ -13,6 +13,9 @@ import pathlib
 
 from PIL import Image
 
+_BALL_CLASS_ID = 32
+_DEFAULT_BALL_CONFIDENCE = 0.50
+
 
 def _validate_confidence(confidence: float) -> float:
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
@@ -90,19 +93,12 @@ class YOLODetector:
             raise ValueError(f"model has no 0: person class map: {names!r}")
         self._model = model
         self._confidence = threshold
+        self._ball_confidence = max(threshold, _DEFAULT_BALL_CONFIDENCE)
+        self._has_ball_class = names.get(_BALL_CLASS_ID) == "sports ball"
 
-    def detect_people(
-        self, image: Image.Image
-    ) -> list[tuple[float, float, float, float]]:
-        """Return person boxes as float ``(left, top, right, bottom)`` tuples.
-
-        ``image`` must be an RGB Pillow image with positive dimensions;
-        anything else raises ``ValueError`` before any inference. An image
-        without detections returns ``[]``. Structurally invalid backend
-        responses (result count other than one, misaligned rows) or an
-        invalid retained person box/confidence raise ``RuntimeError``.
-        Inference errors propagate; the image is never mutated or saved.
-        """
+    def _run_predict(
+        self, image: Image.Image, classes: list[int]
+    ) -> list[tuple[float, float, tuple[float, float, float, float]]]:
         if not isinstance(image, Image.Image):
             raise ValueError(f"image must be a Pillow image, got {type(image).__name__}")
         if image.mode != "RGB":
@@ -112,7 +108,7 @@ class YOLODetector:
             raise ValueError(f"image has non-positive dimensions: {width}x{height}")
         results = self._model.predict(
             image,
-            classes=[0],
+            classes=classes,
             conf=self._confidence,
             device="cpu",
             imgsz=640,
@@ -130,25 +126,26 @@ class YOLODetector:
             return []
         try:
             xyxy = _as_rows(getattr(boxes, "xyxy", None))
-            classes = _as_rows(getattr(boxes, "cls", None))
+            raw_classes = _as_rows(getattr(boxes, "cls", None))
             confidences = _as_rows(getattr(boxes, "conf", None))
         except (TypeError, ValueError) as exc:
             raise RuntimeError(f"misaligned backend response: {exc}") from exc
-        if not len(xyxy) == len(classes) == len(confidences):
+        if not len(xyxy) == len(raw_classes) == len(confidences):
             raise RuntimeError(
                 "misaligned backend response:"
-                f" {len(xyxy)} boxes, {len(classes)} classes,"
+                f" {len(xyxy)} boxes, {len(raw_classes)} classes,"
                 f" {len(confidences)} confidences"
             )
-        people = []
-        for raw_box, raw_class, raw_conf in zip(xyxy, classes, confidences):
+        allowed = set(classes)
+        retained: list[tuple[float, float, tuple[float, float, float, float]]] = []
+        for raw_box, raw_class, raw_conf in zip(xyxy, raw_classes, confidences):
             try:
                 class_id = float(raw_class)  # type: ignore[arg-type]
             except (TypeError, ValueError, OverflowError) as exc:
                 raise RuntimeError(
                     f"invalid backend class: {raw_class!r}"
                 ) from exc
-            if class_id != 0:
+            if class_id not in allowed:
                 continue
             try:
                 conf_value = float(raw_conf)  # type: ignore[arg-type]
@@ -160,5 +157,40 @@ class YOLODetector:
                 raise RuntimeError(f"invalid retained confidence: {raw_conf!r}")
             if conf_value < self._confidence:
                 continue
-            people.append(_checked_box(raw_box, width, height))
-        return people
+            retained.append((class_id, conf_value, _checked_box(raw_box, width, height)))
+        return retained
+
+    def detect_people(
+        self, image: Image.Image
+    ) -> list[tuple[float, float, float, float]]:
+        """Return person boxes as float ``(left, top, right, bottom)`` tuples.
+
+        ``image`` must be an RGB Pillow image with positive dimensions;
+        anything else raises ``ValueError`` before any inference. An image
+        without detections returns ``[]``. Structurally invalid backend
+        responses (result count other than one, misaligned rows) or an
+        invalid retained person box/confidence raise ``RuntimeError``.
+        Inference errors propagate; the image is never mutated or saved.
+        """
+        return [
+            box for class_id, _conf, box in self._run_predict(image, [0])
+            if class_id == 0
+        ]
+
+    def detect_scene(
+        self, image: Image.Image
+    ) -> tuple[
+        list[tuple[float, float, float, float]],
+        list[tuple[float, float, float, float]],
+    ]:
+        """Detect people and sports balls in a single YOLO pass."""
+        if not self._has_ball_class:
+            return (self.detect_people(image), [])
+        people: list[tuple[float, float, float, float]] = []
+        balls: list[tuple[float, float, float, float]] = []
+        for class_id, conf_value, box in self._run_predict(image, [0, _BALL_CLASS_ID]):
+            if class_id == 0:
+                people.append(box)
+            elif class_id == _BALL_CLASS_ID and conf_value >= self._ball_confidence:
+                balls.append(box)
+        return (people, balls)

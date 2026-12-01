@@ -142,12 +142,41 @@ def test_f2_ollama_validator_sends_resized_images_and_parses_verdicts(monkeypatc
     assert body["think"] is False
     assert body["format"] == "json"
     assert body["options"]["temperature"] == 0
-    assert body["options"]["num_predict"] == 120
+    assert body["options"]["num_predict"] == 80
+    assert body["options"]["num_ctx"] == 1024
     images = body["messages"][0]["images"]
     assert len(images) == 2
     for encoded in images:
         decoded = Image.open(io.BytesIO(base64.b64decode(encoded)))
         assert max(decoded.size) <= 512
+
+
+def test_f2_ollama_validator_single_viewfinder_image_when_crop_box_given(monkeypatch):
+    captured: list[dict] = []
+
+    def fake_urlopen(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        captured.append(body)
+        return _FakeHTTPResponse({
+            "message": {"content": json.dumps({"resultado": "aceptable"})}
+        })
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    validator = OllamaValidator("http://ollama:11434", "lfm3-vl")
+    orig = Image.new("RGB", (2000, 1000), (200, 200, 200))
+    crop_box = (500, 200, 1500, 800)
+    crop = orig.crop(crop_box)
+
+    verdict, reason = validator.validate_crop(orig, crop, crop_box=crop_box)
+    assert (verdict, reason) == ("aceptable", "")
+    assert len(captured) == 1
+    images = captured[0]["messages"][0]["images"]
+    assert len(images) == 1
+    decoded = Image.open(io.BytesIO(base64.b64decode(images[0])))
+    assert max(decoded.size) <= 512
+    # Center of crop remains bright; corner outside crop is darkened.
+    cx, cy = decoded.width // 2, decoded.height // 2
+    assert sum(decoded.getpixel((cx, cy))) > sum(decoded.getpixel((2, 2))) * 2
 
 
 @pytest.mark.parametrize(
@@ -312,12 +341,105 @@ def test_f5_settings_and_build_validator():
         "AUTOCROP_OLLAMA_URL": "http://ollama:11434",
         "AUTOCROP_OLLAMA_MODEL": "lfm3-vl",
         "AUTOCROP_OLLAMA_TIMEOUT": "45",
+        "AUTOCROP_OLLAMA_PARALLEL": "3",
     })
     validator = runtime.build_validator(custom)
     assert isinstance(validator, OllamaValidator)
     assert validator.base_url == "http://ollama:11434"
     assert validator.model == "lfm3-vl"
     assert validator.timeout == 45.0
+    assert validator.concurrency == 3
+
+
+def test_f6_parallel_vlm_writes_sorted_review_log(tmp_path):
+    import threading
+    import time
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    _make_jpg(in_dir / "a.jpg", color=(10, 10, 10))
+    _make_jpg(in_dir / "b.jpg", color=(20, 20, 20))
+    _make_jpg(in_dir / "c.jpg", color=(30, 30, 30))
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    class _ConcurrentValidator:
+        concurrency = 2
+
+        def validate_crop(self, original, crop, *, crop_box=None):
+            nonlocal active, peak
+            assert crop_box is not None
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                pixel = original.getpixel((0, 0))[0]
+                if pixel < 15:
+                    time.sleep(0.05)
+                    return ("revision", "corte en a")
+                if pixel < 25:
+                    return ("aceptable", "")
+                return ("revision", "corte en c")
+            finally:
+                with lock:
+                    active -= 1
+
+    summary = process_folder(
+        in_dir, out_dir, _StubDetector([(100, 100, 300, 350)]), None, 0.15,
+        validator=_ConcurrentValidator(),
+    )
+    assert summary == {"processed": 3, "saved": 1, "review": 2, "skipped": 0}
+    assert peak >= 2
+    assert (out_dir / "review.log").read_text(encoding="utf-8") == (
+        "a.jpg: vlm_rejected: corte en a\n"
+        "c.jpg: vlm_rejected: corte en c\n"
+    )
+
+
+def test_f6_trivial_crop_skips_validator(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    photo = in_dir / "full.jpg"
+    _make_jpg(photo, size=(900, 600))
+
+    validator = _StubValidator(("revision", "should not run"))
+    # Subject spans almost the entire 3:2 frame -> crop covers ~100% (>= 95%).
+    status, _detail = process_image(
+        photo, out_dir, out_dir / "review",
+        _StubDetector([(10, 10, 890, 590)]), None, 0.15,
+        validator=validator,
+    )
+    assert status == "saved"
+    assert validator.calls == []
+
+
+def test_f6_ball_outside_crop_rejects_before_validator(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    photo = in_dir / "ball.jpg"
+    original_bytes = _make_jpg(photo, size=(1200, 800))
+
+    class _SceneDetector:
+        def detect_people(self, image):
+            return [(100.0, 200.0, 300.0, 500.0)]
+
+        def detect_scene(self, image):
+            # Ball just outside the crop to the right, close to the player.
+            return ([(100.0, 200.0, 300.0, 500.0)], [(650.0, 350.0, 700.0, 400.0)])
+
+    validator = _StubValidator(("aceptable", "ok"))
+    status, detail = process_image(
+        photo, out_dir, out_dir / "review", _SceneDetector(), None, 0.15,
+        validator=validator,
+    )
+    assert (status, detail) == ("review", "ball_outside_crop")
+    assert validator.calls == []
+    assert (out_dir / "review" / "ball.jpg").read_bytes() == original_bytes
 
 
 def test_f5_worker_and_job_service_propagate_validator(tmp_path):

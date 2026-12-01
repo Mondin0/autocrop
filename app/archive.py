@@ -123,6 +123,8 @@ def _build_report(
         "a quién encuadrar.</li>"
         "<li><code>partial_person</code>: el recorte cortaría parcialmente "
         "a una persona detectada de tamaño relevante.</li>"
+        "<li><code>ball_outside_crop</code>: el recorte dejaría fuera una "
+        "pelota detectada cerca de la jugada.</li>"
         "<li><code>no_valid_crop</code>: no se pudo generar un recorte válido.</li>"
         "<li><code>vlm_rejected</code>: el evaluador visual local señaló un "
         "problema en el recorte.</li>"

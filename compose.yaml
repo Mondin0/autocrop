@@ -67,6 +67,7 @@ services:
       AUTOCROP_OLLAMA_URL: "${AUTOCROP_OLLAMA_URL:-http://ollama:11434}"
       AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
       AUTOCROP_OLLAMA_TIMEOUT: "${AUTOCROP_OLLAMA_TIMEOUT:-60}"
+      AUTOCROP_OLLAMA_PARALLEL: "${AUTOCROP_OLLAMA_PARALLEL:-2}"
     depends_on:
       redis:
         condition: service_healthy
@@ -124,6 +125,8 @@ services:
     container_name: autocrop-ollama
     environment:
       OLLAMA_NO_CLOUD: "1"
+      OLLAMA_NUM_PARALLEL: "${AUTOCROP_OLLAMA_PARALLEL:-2}"
+      OLLAMA_MAX_LOADED_MODELS: "1"
       AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
     volumes:
       - ollama-data:/root/.ollama

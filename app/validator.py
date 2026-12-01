@@ -8,24 +8,35 @@ import json
 import urllib.error
 import urllib.request
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageEnhance
 
 DEFAULT_MODEL = "lfm3-vl"
 DEFAULT_TIMEOUT = 60.0
+DEFAULT_CONCURRENCY = 2
 MAX_IMAGE_SIDE = 512
 _MAX_REASON_CHARS = 200
-_NUM_PREDICT = 120
+_NUM_PREDICT = 80
+_NUM_CTX = 1024
+_OUTSIDE_BRIGHTNESS = 0.35
+_FRAME_COLOR = (255, 230, 0)
+_FRAME_WIDTH = 3
 _VALID_VERDICTS = frozenset({"aceptable", "revision", "incierto"})
 
-_PROMPT = (
-    "La primera imagen es la foto original y la segunda es el recorte. "
-    "Compara ambas. ¿El recorte conserva la acción y las personas importantes "
-    "sin cortes problemáticos ni pérdida de una pelota relevante? "
-    "No supongas que siempre hay pelota. Si no puedes estar seguro indica "
-    "incierto. Responde solo JSON con los campos \"resultado\" "
-    "(aceptable, revision o incierto) y \"motivo\" (una frase breve en "
-    "español indicando qué elemento se cortó, faltó o quedó bien encuadrado "
-    "y en qué parte de la foto)."
+_PROMPT_BOX = (
+    "El recuadro amarillo muestra el recorte propuesto sobre la foto original "
+    "(lo sombreado queda fuera). ¿El recorte conserva la acción y personas "
+    "importantes sin cortes problemáticos ni pérdida de una pelota relevante? "
+    "No supongas que siempre hay pelota. Responde solo JSON: si es bueno, "
+    '{"resultado":"aceptable"}; si hay problema o duda, '
+    '{"resultado":"revision"|"incierto","motivo":"frase breve en español"}.'
+)
+
+_PROMPT_PAIR = (
+    "Primera imagen: foto original. Segunda: recorte. ¿El recorte conserva la "
+    "acción y personas importantes sin cortes problemáticos ni pérdida de una "
+    "pelota relevante? No supongas que siempre hay pelota. Responde solo JSON: "
+    'si es bueno, {"resultado":"aceptable"}; si hay problema o duda, '
+    '{"resultado":"revision"|"incierto","motivo":"frase breve en español"}.'
 )
 
 
@@ -36,13 +47,46 @@ def _clean_reason(value: object) -> str:
     return text[:_MAX_REASON_CHARS]
 
 
+def _encode_jpeg(rgb: Image.Image) -> str:
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _encode_image(image: Image.Image, max_side: int) -> str:
     rgb = image.convert("RGB")
     if max(rgb.size) > max_side:
         rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=85)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+    return _encode_jpeg(rgb)
+
+
+def _render_viewfinder(
+    original: Image.Image,
+    crop_box: tuple[int, int, int, int],
+    max_side: int,
+) -> str:
+    """Render a single composite image highlighting ``crop_box`` on ``original``."""
+    orig_w, orig_h = original.size
+    rgb = original.convert("RGB")
+    if max(rgb.size) > max_side:
+        rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    rw, rh = rgb.size
+    sx = rw / orig_w
+    sy = rh / orig_h
+    left = max(0, min(int(round(crop_box[0] * sx)), rw - 1))
+    top = max(0, min(int(round(crop_box[1] * sy)), rh - 1))
+    right = max(left + 1, min(int(round(crop_box[2] * sx)), rw))
+    bottom = max(top + 1, min(int(round(crop_box[3] * sy)), rh))
+
+    composite = ImageEnhance.Brightness(rgb).enhance(_OUTSIDE_BRIGHTNESS)
+    composite.paste(rgb.crop((left, top, right, bottom)), (left, top))
+    draw = ImageDraw.Draw(composite)
+    draw.rectangle(
+        (left, top, max(left, right - 1), max(top, bottom - 1)),
+        outline=_FRAME_COLOR,
+        width=_FRAME_WIDTH,
+    )
+    return _encode_jpeg(composite)
 
 
 class OllamaValidator:
@@ -55,30 +99,46 @@ class OllamaValidator:
         *,
         timeout: float = DEFAULT_TIMEOUT,
         max_side: int = MAX_IMAGE_SIDE,
+        concurrency: int = DEFAULT_CONCURRENCY,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = float(timeout)
         self.max_side = int(max_side)
+        self.concurrency = max(1, int(concurrency))
 
     def validate_crop(
-        self, original: Image.Image, crop: Image.Image
+        self,
+        original: Image.Image,
+        crop: Image.Image,
+        *,
+        crop_box: tuple[int, int, int, int] | None = None,
     ) -> tuple[str, str]:
         """Return ``(verdict, reason)``; fail-safe to ``("unavailable", ...)``."""
+        if crop_box is not None:
+            prompt = _PROMPT_BOX
+            images = [_render_viewfinder(original, crop_box, self.max_side)]
+        else:
+            prompt = _PROMPT_PAIR
+            images = [
+                _encode_image(original, self.max_side),
+                _encode_image(crop, self.max_side),
+            ]
         payload = {
             "model": self.model,
             "stream": False,
             "think": False,
             "format": "json",
-            "options": {"temperature": 0, "num_predict": _NUM_PREDICT},
+            "options": {
+                "temperature": 0,
+                "num_predict": _NUM_PREDICT,
+                "num_ctx": _NUM_CTX,
+            },
             "messages": [
                 {
                     "role": "user",
-                    "content": _PROMPT,
-                    "images": [
-                        _encode_image(original, self.max_side),
-                        _encode_image(crop, self.max_side),
-                    ],
+                    "content": prompt,
+                    "images": images,
                 }
             ],
         }

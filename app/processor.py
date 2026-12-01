@@ -9,6 +9,8 @@ modified.
 
 from __future__ import annotations
 
+import concurrent.futures
+import inspect
 import math
 import pathlib
 import shutil
@@ -21,6 +23,8 @@ from app.subject import GROUP_RATIO, select_target
 
 _JPEG_SUFFIXES = frozenset({".jpg", ".jpeg"})
 _REVIEW_LOG = "review.log"
+_TRIVIAL_CROP_COVERAGE = 0.95
+_BALL_PROXIMITY_FACTOR = 2.0
 
 
 def default_ratio(width: int, height: int) -> tuple[int, int]:
@@ -145,7 +149,52 @@ def _reject_batch_destinations(
     check(log_path)
 
 
-def _execute(
+def _accepts_crop_box(validator: object | None) -> bool:
+    if validator is None:
+        return False
+    fn = getattr(validator, "validate_crop", None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return (
+        "crop_box" in params
+        or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    )
+
+
+def _ball_outside_crop(
+    balls: list[tuple[float, float, float, float]],
+    subject: tuple[float, float, float, float],
+    crop: tuple[int, int, int, int],
+) -> bool:
+    if not balls:
+        return False
+    sx = (subject[0] + subject[2]) / 2.0
+    sy = (subject[1] + subject[3]) / 2.0
+    max_dist = _BALL_PROXIMITY_FACTOR * max(
+        subject[2] - subject[0], subject[3] - subject[1]
+    )
+    for bl, bt, br, bb in balls:
+        if bl < crop[0] or bt < crop[1] or br > crop[2] or bb > crop[3]:
+            bx = (bl + br) / 2.0
+            by = (bt + bb) / 2.0
+            if math.hypot(bx - sx, by - sy) <= max_dist:
+                return True
+    return False
+
+
+def _is_trivial_crop(image: Image.Image, crop: tuple[int, int, int, int]) -> bool:
+    img_area = image.width * image.height
+    if img_area <= 0:
+        return False
+    crop_area = (crop[2] - crop[0]) * (crop[3] - crop[1])
+    return (crop_area / img_area) >= _TRIVIAL_CROP_COVERAGE
+
+
+def _prepare_candidate(
     image_path: pathlib.Path,
     output_dir: pathlib.Path,
     review_dir: pathlib.Path,
@@ -153,8 +202,8 @@ def _execute(
     ratio: tuple[int, int] | None,
     margin: float,
     validator: object | None = None,
-) -> tuple[str, str, dict]:
-    """Run the full pipeline for one file; return (status, detail, info)."""
+) -> tuple[str, ...]:
+    """Run detection, selection, geometry and fast pre-filters on one file."""
     name = image_path.name
     try:
         with Image.open(image_path) as handle:
@@ -162,13 +211,18 @@ def _execute(
             image.load()
     except Exception:
         shutil.copy2(image_path, review_dir / name)
-        return ("review", "unreadable",
+        return ("done", "review", "unreadable",
                 {"boxes": [], "subject": None, "crop": None})
-    boxes = detector.detect_people(image)  # type: ignore[union-attr]
+    detect_scene = getattr(detector, "detect_scene", None)
+    if callable(detect_scene):
+        boxes, balls = detect_scene(image)
+    else:
+        boxes = detector.detect_people(image)  # type: ignore[union-attr]
+        balls = []
     subject, reason = select_target(image, boxes)
     if reason in ("no_person", "ambiguous_subject"):
         shutil.copy2(image_path, review_dir / name)
-        return ("review", reason,
+        return ("done", "review", reason,
                 {"boxes": list(boxes), "subject": None, "crop": None})
     if ratio is not None:
         effective = ratio
@@ -179,7 +233,7 @@ def _execute(
     crop = calculate_crop(image.width, image.height, subject, effective, margin)
     if crop is None:
         shutil.copy2(image_path, review_dir / name)
-        return ("review", "no_valid_crop",
+        return ("done", "review", "no_valid_crop",
                 {"boxes": list(boxes), "subject": subject, "crop": None})
     # ponytail: small or undetected people can still be cut; improve only with
     # independently labelled, diverse events rather than guessing intent.
@@ -191,22 +245,100 @@ def _execute(
                 and (left < crop[0] or top < crop[1]
                      or right > crop[2] or bottom > crop[3])):
             shutil.copy2(image_path, review_dir / name)
-            return ("review", "partial_person",
+            return ("done", "review", "partial_person",
                     {"boxes": list(boxes), "subject": subject, "crop": crop})
+    if _ball_outside_crop(balls, subject, crop):
+        shutil.copy2(image_path, review_dir / name)
+        return ("done", "review", "ball_outside_crop",
+                {"boxes": list(boxes), "subject": subject, "crop": crop})
     cropped = image.crop(crop)
-    if validator is not None:
-        try:
-            verdict, vlm_reason = validator.validate_crop(image, cropped)  # type: ignore[union-attr]
-        except Exception:
-            verdict, vlm_reason = ("unavailable", "")
-        if verdict != "aceptable":
-            shutil.copy2(image_path, review_dir / name)
-            return ("review", _format_vlm_reason(verdict, vlm_reason),
-                    {"boxes": list(boxes), "subject": subject, "crop": crop})
+    info = {"boxes": list(boxes), "subject": subject, "crop": crop}
+    if validator is None or _is_trivial_crop(image, crop):
+        destination = output_dir / name
+        cropped.save(destination, format="JPEG", quality=95)
+        return ("done", "saved", str(destination), info)
+    return ("validate", image, cropped, crop, info)
+
+
+def _validate_and_save(
+    image_path: pathlib.Path,
+    output_dir: pathlib.Path,
+    review_dir: pathlib.Path,
+    image: Image.Image,
+    cropped: Image.Image,
+    crop: tuple[int, int, int, int],
+    info: dict,
+    validator: object,
+    pass_crop_box: bool,
+) -> tuple[str, str, dict]:
+    name = image_path.name
+    try:
+        if pass_crop_box:
+            verdict, vlm_reason = validator.validate_crop(  # type: ignore[union-attr]
+                image, cropped, crop_box=crop)
+        else:
+            verdict, vlm_reason = validator.validate_crop(  # type: ignore[union-attr]
+                image, cropped)
+    except Exception:
+        verdict, vlm_reason = ("unavailable", "")
+    if verdict != "aceptable":
+        shutil.copy2(image_path, review_dir / name)
+        return ("review", _format_vlm_reason(verdict, vlm_reason), info)
     destination = output_dir / name
     cropped.save(destination, format="JPEG", quality=95)
-    return ("saved", str(destination),
-            {"boxes": list(boxes), "subject": subject, "crop": crop})
+    return ("saved", str(destination), info)
+
+
+def _execute(
+    image_path: pathlib.Path,
+    output_dir: pathlib.Path,
+    review_dir: pathlib.Path,
+    detector: object,
+    ratio: tuple[int, int] | None,
+    margin: float,
+    validator: object | None = None,
+    *,
+    pass_crop_box: bool | None = None,
+) -> tuple[str, str, dict]:
+    """Run the full pipeline for one file; return (status, detail, info)."""
+    prep = _prepare_candidate(
+        image_path, output_dir, review_dir, detector, ratio, margin, validator)
+    if prep[0] == "done":
+        return (prep[1], prep[2], prep[3])  # type: ignore[return-value]
+    _tag, image, cropped, crop, info = prep
+    use_box = _accepts_crop_box(validator) if pass_crop_box is None else pass_crop_box
+    return _validate_and_save(
+        image_path, output_dir, review_dir, image, cropped, crop, info,
+        validator, use_box)
+
+
+def _record_outcome(
+    entry: pathlib.Path,
+    status: str,
+    detail: str,
+    info: dict,
+    summary: dict[str, int],
+    review_by_name: dict[str, str],
+    total: int,
+    on_progress: Callable[[dict[str, int | str | None]], None] | None,
+) -> None:
+    print(f"Detected {len(info['boxes'])} person(s)")
+    if info["subject"] is not None:
+        print(f"Selected subject bbox: {info['subject']!r}")
+    if info["crop"] is not None:
+        print(f"Crop: {info['crop']!r}")
+    summary["processed"] += 1
+    if status == "saved":
+        print(f"Saved {detail}")
+        summary["saved"] += 1
+    else:
+        print(f"Review ({entry.name}: {detail})")
+        summary["review"] += 1
+        review_by_name[entry.name] = detail
+    if on_progress is not None:
+        on_progress({"current": entry.name, "processed": summary["processed"],
+                     "total": total, "saved": summary["saved"],
+                     "review": summary["review"]})
 
 
 def process_image(
@@ -264,38 +396,81 @@ def process_folder(
     output_dir.mkdir(parents=True, exist_ok=True)
     review_dir.mkdir(parents=True, exist_ok=True)
     summary = {"processed": 0, "saved": 0, "review": 0, "skipped": 0}
-    log_lines = []
+    review_by_name: dict[str, str] = {}
     total = len(batch)
-    for entry in entries:
-        if entry.is_dir() or not entry.is_file():
-            continue
-        if entry.suffix.lower() not in _JPEG_SUFFIXES:
-            print(f"Skipped {entry.name}: unsupported extension")
-            summary["skipped"] += 1
-            continue
-        if on_progress is not None:
-            on_progress({"current": entry.name, "processed": summary["processed"],
-                         "total": total, "saved": summary["saved"],
-                         "review": summary["review"]})
-        summary["processed"] += 1
-        print(f"Processing {entry.name}")
-        status, detail, info = _execute(
-            entry, output_dir, review_dir, detector, ratio, margin, validator)
-        print(f"Detected {len(info['boxes'])} person(s)")
-        if info["subject"] is not None:
-            print(f"Selected subject bbox: {info['subject']!r}")
-        if info["crop"] is not None:
-            print(f"Crop: {info['crop']!r}")
-        if status == "saved":
-            print(f"Saved {detail}")
-            summary["saved"] += 1
-        else:
-            print(f"Review ({entry.name}: {detail})")
-            summary["review"] += 1
-            log_lines.append(f"{entry.name}: {detail}\n")
-        if on_progress is not None:
-            on_progress({"current": entry.name, "processed": summary["processed"],
-                         "total": total, "saved": summary["saved"],
-                         "review": summary["review"]})
+    pass_crop_box = _accepts_crop_box(validator)
+    raw_workers = getattr(validator, "concurrency", 1) if validator is not None else 1
+    vlm_workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) and not isinstance(raw_workers, bool) else 1
+
+    if vlm_workers == 1:
+        for entry in entries:
+            if entry.is_dir() or not entry.is_file():
+                continue
+            if entry.suffix.lower() not in _JPEG_SUFFIXES:
+                print(f"Skipped {entry.name}: unsupported extension")
+                summary["skipped"] += 1
+                continue
+            if on_progress is not None:
+                on_progress({"current": entry.name, "processed": summary["processed"],
+                             "total": total, "saved": summary["saved"],
+                             "review": summary["review"]})
+            print(f"Processing {entry.name}")
+            status, detail, info = _execute(
+                entry, output_dir, review_dir, detector, ratio, margin,
+                validator, pass_crop_box=pass_crop_box)
+            _record_outcome(
+                entry, status, detail, info, summary, review_by_name,
+                total, on_progress)
+    else:
+        max_in_flight = vlm_workers * 2
+        pending: dict[concurrent.futures.Future, pathlib.Path] = {}
+
+        def _drain(min_done: int) -> None:
+            while len(pending) >= min_done and pending:
+                done, _ = concurrent.futures.wait(
+                    pending.keys(),
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done:
+                    done_entry = pending.pop(fut)
+                    status, detail, info = fut.result()
+                    _record_outcome(
+                        done_entry, status, detail, info, summary,
+                        review_by_name, total, on_progress)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=vlm_workers) as pool:
+            for entry in entries:
+                if entry.is_dir() or not entry.is_file():
+                    continue
+                if entry.suffix.lower() not in _JPEG_SUFFIXES:
+                    print(f"Skipped {entry.name}: unsupported extension")
+                    summary["skipped"] += 1
+                    continue
+                if len(pending) >= max_in_flight:
+                    _drain(max_in_flight)
+                if on_progress is not None:
+                    on_progress({"current": entry.name,
+                                 "processed": summary["processed"],
+                                 "total": total, "saved": summary["saved"],
+                                 "review": summary["review"]})
+                print(f"Processing {entry.name}")
+                prep = _prepare_candidate(
+                    entry, output_dir, review_dir, detector, ratio, margin,
+                    validator)
+                if prep[0] == "done":
+                    _record_outcome(
+                        entry, prep[1], prep[2], prep[3], summary,  # type: ignore[arg-type]
+                        review_by_name, total, on_progress)
+                else:
+                    _tag, image, cropped, crop, info = prep
+                    fut = pool.submit(
+                        _validate_and_save,
+                        entry, output_dir, review_dir, image, cropped, crop,
+                        info, validator, pass_crop_box,
+                    )
+                    pending[fut] = entry
+            _drain(1)
+
+    log_lines = [f"{name}: {review_by_name[name]}\n" for name in sorted(review_by_name)]
     (output_dir / _REVIEW_LOG).write_text("".join(log_lines), encoding="utf-8")
     return summary

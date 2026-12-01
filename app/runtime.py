@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from app.jobs import JobService, RedisStateStore, S3BlobStore
-from app.validator import DEFAULT_MODEL, DEFAULT_TIMEOUT, OllamaValidator
+from app.validator import (DEFAULT_CONCURRENCY, DEFAULT_MODEL, DEFAULT_TIMEOUT,
+                           OllamaValidator)
 
 log = logging.getLogger("autocrop.runtime")
 
@@ -33,6 +34,7 @@ class Settings:
     ollama_url: str = ""
     ollama_model: str = DEFAULT_MODEL
     ollama_timeout: float = DEFAULT_TIMEOUT
+    ollama_parallel: int = DEFAULT_CONCURRENCY
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -44,6 +46,8 @@ class Settings:
         defaults = cls()
         raw_timeout = src.get("AUTOCROP_OLLAMA_TIMEOUT", "").strip()
         timeout = float(raw_timeout) if raw_timeout else defaults.ollama_timeout
+        raw_parallel = src.get("AUTOCROP_OLLAMA_PARALLEL", "").strip()
+        parallel = max(1, int(raw_parallel)) if raw_parallel else defaults.ollama_parallel
         return cls(
             redis_url=get("AUTOCROP_REDIS_URL", defaults.redis_url),
             s3_endpoint=get("AUTOCROP_S3_ENDPOINT", defaults.s3_endpoint),
@@ -55,6 +59,7 @@ class Settings:
             ollama_url=src.get("AUTOCROP_OLLAMA_URL", defaults.ollama_url).strip(),
             ollama_model=get("AUTOCROP_OLLAMA_MODEL", defaults.ollama_model),
             ollama_timeout=timeout,
+            ollama_parallel=parallel,
         )
 
 
@@ -66,6 +71,7 @@ def build_validator(settings: Settings) -> OllamaValidator | None:
         settings.ollama_url,
         settings.ollama_model,
         timeout=settings.ollama_timeout,
+        concurrency=settings.ollama_parallel,
     )
 
 
