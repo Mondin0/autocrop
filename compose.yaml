@@ -68,6 +68,7 @@ services:
       AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
       AUTOCROP_OLLAMA_TIMEOUT: "${AUTOCROP_OLLAMA_TIMEOUT:-60}"
       AUTOCROP_OLLAMA_PARALLEL: "${AUTOCROP_OLLAMA_PARALLEL:-2}"
+      OMP_NUM_THREADS: "${AUTOCROP_OMP_THREADS:-2}"
     depends_on:
       redis:
         condition: service_healthy
@@ -127,20 +128,25 @@ services:
       OLLAMA_NO_CLOUD: "1"
       OLLAMA_NUM_PARALLEL: "${AUTOCROP_OLLAMA_PARALLEL:-2}"
       OLLAMA_MAX_LOADED_MODELS: "1"
-      AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
     volumes:
       - ollama-data:/root/.ollama
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        ollama serve &
-        pid=$$!
-        until ollama list >/dev/null 2>&1; do sleep 1; done
-        if ! ollama show "$${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}" >/dev/null 2>&1; then
-          ollama pull "$${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}" || true
-        fi
-        wait $$pid
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+      start_interval: 3s
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: autocrop-ollama-pull
+    environment:
+      OLLAMA_HOST: "http://ollama:11434"
+    entrypoint: ["/bin/ollama", "pull", "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: on-failure
 volumes:
   redis-data:
   rustfs-data:

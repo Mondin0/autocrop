@@ -89,11 +89,20 @@ def test_f1_compose_defines_ollama_service_and_worker_env():
     assert str(env.get("OLLAMA_NO_CLOUD")) == "1"
     assert "ollama-data" in doc.get("volumes", {})
     assert any("ollama-data:/root/.ollama" in str(v) for v in ollama.get("volumes", []))
-    entry = " ".join(str(x) for x in (ollama.get("entrypoint") or []))
-    cmd = " ".join(str(x) for x in (ollama.get("command") or []))
+    assert ollama.get("healthcheck", {}).get("test")
+
+    assert "ollama-pull" in services
+    pull = services["ollama-pull"]
+    assert pull["image"] == "ollama/ollama:latest"
+    assert not pull.get("ports")
+    assert pull.get("network_mode") != "host"
+    assert pull.get("environment", {}).get("OLLAMA_HOST") == "http://ollama:11434"
+    assert pull.get("depends_on", {}).get("ollama", {}).get("condition") == "service_healthy"
+    assert pull.get("restart") == "on-failure"
+    entry = " ".join(str(x) for x in (pull.get("entrypoint") or []))
+    cmd = " ".join(str(x) for x in (pull.get("command") or []))
     boot = f"{entry} {cmd}"
-    assert "ollama serve" in boot
-    assert "ollama pull" in boot
+    assert "pull" in boot
     assert "lfm3-vl" in boot
 
     worker_env = services["worker"].get("environment", {})

@@ -263,9 +263,13 @@ def process_archive(
                         for arc in arcs:
                             source = entries[arc]
                             if isinstance(source, bytes):
-                                out_zf.writestr(arc, source)
+                                out_zf.writestr(
+                                    arc, source,
+                                    compress_type=zipfile.ZIP_DEFLATED)
                             else:
-                                out_zf.write(source, arc)
+                                out_zf.write(
+                                    source, arc,
+                                    compress_type=zipfile.ZIP_STORED)
                 try:
                     os.link(tmp_out, output_zip)
                 except FileExistsError as exc:
