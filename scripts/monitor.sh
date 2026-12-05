@@ -59,11 +59,11 @@ render_once() {
     printf '  (ningun contenedor autocrop-* en ejecucion)\n'
   fi
 
-  printf '\n[3] Ollama activo (ollama ps)\n'
-  if docker exec autocrop-ollama ollama ps 2>/dev/null | sed 's/^/  /'; then
-    :
+  printf '\n[3] Replicas VLM activas (autocrop-vlm)\n'
+  if docker inspect autocrop-vlm >/dev/null 2>&1; then
+    docker exec autocrop-vlm bash -c 'ps -eo pid,comm,pcpu,pmem,args | awk '\''$2=="llama-server"{port=""; for(i=1;i<=NF;i++) if($i=="--port"){port=$(i+1)} printf "  pid=%-6s port=:%-5s CPU=%-5s MEM=%s%%\n", $1, port, $3, $4}'\''' 2>/dev/null || printf '  (sin procesos llama-server activos)\n'
   else
-    printf '  (autocrop-ollama no disponible)\n'
+    printf '  (autocrop-vlm no disponible)\n'
   fi
 
   printf '\n[4] Ultimas lineas del worker\n'

@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 from app.jobs import JobService, RedisStateStore, S3BlobStore
 from app.validator import (DEFAULT_CONCURRENCY, DEFAULT_MODEL, DEFAULT_TIMEOUT,
-                           OllamaValidator)
+                           LlamaServerValidator, OllamaValidator)
 
 log = logging.getLogger("autocrop.runtime")
 
@@ -35,6 +35,7 @@ class Settings:
     ollama_model: str = DEFAULT_MODEL
     ollama_timeout: float = DEFAULT_TIMEOUT
     ollama_parallel: int = DEFAULT_CONCURRENCY
+    vlm_urls: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -48,6 +49,10 @@ class Settings:
         timeout = float(raw_timeout) if raw_timeout else defaults.ollama_timeout
         raw_parallel = src.get("AUTOCROP_OLLAMA_PARALLEL", "").strip()
         parallel = max(1, int(raw_parallel)) if raw_parallel else defaults.ollama_parallel
+        raw_vlm_urls = src.get("AUTOCROP_VLM_URLS", "")
+        vlm_urls = tuple(
+            u.strip().rstrip("/") for u in raw_vlm_urls.split(",") if u.strip()
+        )
         return cls(
             redis_url=get("AUTOCROP_REDIS_URL", defaults.redis_url),
             s3_endpoint=get("AUTOCROP_S3_ENDPOINT", defaults.s3_endpoint),
@@ -60,11 +65,17 @@ class Settings:
             ollama_model=get("AUTOCROP_OLLAMA_MODEL", defaults.ollama_model),
             ollama_timeout=timeout,
             ollama_parallel=parallel,
+            vlm_urls=vlm_urls,
         )
 
 
-def build_validator(settings: Settings) -> OllamaValidator | None:
-    """Return an ``OllamaValidator`` when ``ollama_url`` is configured."""
+def build_validator(settings: Settings) -> LlamaServerValidator | OllamaValidator | None:
+    """Return a local VLM validator: llama-server pool first, then Ollama fallback."""
+    if settings.vlm_urls:
+        return LlamaServerValidator(
+            settings.vlm_urls,
+            timeout=settings.ollama_timeout,
+        )
     if not settings.ollama_url.strip():
         return None
     return OllamaValidator(

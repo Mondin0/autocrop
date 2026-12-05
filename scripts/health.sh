@@ -23,6 +23,8 @@ read_env_var() {
 API_PORT="$(read_env_var AUTOCROP_API_PORT 8000)"
 FRONTEND_PORT="$(read_env_var AUTOCROP_FRONTEND_PORT 8080)"
 OLLAMA_MODEL="$(read_env_var AUTOCROP_OLLAMA_MODEL lfm3-vl)"
+VLM_REPLICAS="$(read_env_var AUTOCROP_VLM_REPLICAS 8)"
+VLM_PORT_START="$(read_env_var AUTOCROP_VLM_PORT_START 8081)"
 
 FAILURES=0
 ok()   { printf '[OK]   %s\n' "$1"; }
@@ -35,7 +37,7 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 printf '=== 1. Contenedores ===\n'
-for name in autocrop-redis autocrop-rustfs autocrop-ollama autocrop-api autocrop-worker autocrop-frontend; do
+for name in autocrop-redis autocrop-rustfs autocrop-vlm autocrop-api autocrop-worker autocrop-frontend; do
   if ! docker inspect "$name" >/dev/null 2>&1; then
     fail "$name: no existe (stack no levantado)"
     continue
@@ -52,20 +54,6 @@ for name in autocrop-redis autocrop-rustfs autocrop-ollama autocrop-api autocrop
     ok "$name: $state (health=$health)"
   fi
 done
-
-if docker inspect autocrop-ollama-pull >/dev/null 2>&1; then
-  p_state="$(docker inspect -f '{{.State.Status}}' autocrop-ollama-pull)"
-  p_exit="$(docker inspect -f '{{.State.ExitCode}}' autocrop-ollama-pull)"
-  if [[ "$p_state" == "exited" && "$p_exit" == "0" ]]; then
-    ok "autocrop-ollama-pull: completado (exit 0)"
-  elif [[ "$p_state" == "running" ]]; then
-    warn "autocrop-ollama-pull: descargando modelo ($OLLAMA_MODEL)..."
-  else
-    fail "autocrop-ollama-pull: estado=$p_state exit=$p_exit"
-  fi
-else
-  warn "autocrop-ollama-pull: no existe"
-fi
 
 printf '\n=== 2. Endpoints y dependencias ===\n'
 if command -v curl >/dev/null 2>&1; then
@@ -98,22 +86,27 @@ else
   fail "RustFS no responde /health"
 fi
 
-printf '\n=== 3. Ollama y modelo (%s) ===\n' "$OLLAMA_MODEL"
-if docker exec autocrop-ollama ollama list >/dev/null 2>&1; then
-  if docker exec autocrop-ollama ollama show "$OLLAMA_MODEL" >/dev/null 2>&1; then
-    ok "Modelo '$OLLAMA_MODEL' disponible en autocrop-ollama"
+printf '\n=== 3. VLM acelerado (%s, %s replicas llama-server) ===\n' "$OLLAMA_MODEL" "$VLM_REPLICAS"
+if docker inspect autocrop-vlm >/dev/null 2>&1; then
+  ready_count="$(docker exec autocrop-vlm bash -c "
+    ok=0
+    for ((i=0; i<${VLM_REPLICAS}; i++)); do
+      p=\$((${VLM_PORT_START} + i))
+      if exec 3<>/dev/tcp/127.0.0.1/\$p 2>/dev/null; then
+        printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+        if grep -q '200 OK' <&3; then ok=\$((ok + 1)); fi
+        exec 3>&-
+      fi
+    done
+    echo \$ok
+  " 2>/dev/null || echo 0)"
+  if [[ "$ready_count" == "$VLM_REPLICAS" ]]; then
+    ok "autocrop-vlm: ${ready_count}/${VLM_REPLICAS} replicas llama-server listas en :${VLM_PORT_START}..:$((VLM_PORT_START + VLM_REPLICAS - 1))"
   else
-    fail "Modelo '$OLLAMA_MODEL' NO esta presente en autocrop-ollama (ver logs de autocrop-ollama-pull)"
-  fi
-  loaded="$(docker exec autocrop-ollama ollama ps 2>/dev/null | tail -n +2 | sed '/^[[:space:]]*$/d' || true)"
-  if [[ -n "$loaded" ]]; then
-    ok "Modelo cargado en memoria:"
-    printf '%s\n' "$loaded" | sed 's/^/       /'
-  else
-    ok "Ollama listo (sin modelo cargado en RAM actualmente)"
+    fail "autocrop-vlm: solo ${ready_count}/${VLM_REPLICAS} replicas listas"
   fi
 else
-  fail "Ollama no responde a 'ollama list'"
+  fail "autocrop-vlm no existe"
 fi
 
 printf '\n=== 4. Disco y volumenes ===\n'

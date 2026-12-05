@@ -15,8 +15,8 @@ import pytest
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-# V3-02 incorpora ollama y su init ollama-pull a los servicios por defecto de Compose.
-V2_DEFAULT = {"api", "worker", "frontend", "redis", "rustfs", "ollama", "ollama-pull"}
+# V3-03 reemplaza ollama + ollama-pull por el servicio acelerado unico vlm.
+V2_DEFAULT = {"api", "worker", "frontend", "redis", "rustfs", "vlm"}
 
 
 def compose() -> dict:

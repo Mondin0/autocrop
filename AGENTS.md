@@ -8,6 +8,7 @@ Construir por etapas Autocrop. El [índice de versiones](PLAN.md) distingue la C
 - `.plans/vN/NN-nombre/`: carpeta de una etapa. `plan.md`: contrato, criterios de aceptación y estado. `registro.md`: evidencia de ejecución y revisión. La numeración reinicia en cada versión.
 - `AGENTS.md`: dinámica de trabajo e instrucciones comunes a todos los agentes.
 - `README.md`: instalación y uso cuando exista una implementación ejecutable; no duplicar los planes.
+- `scripts/README.md`: toolkit determinista de verificación y operación (`health.sh`, `monitor.sh`, `triage.sh`, `bench.sh`) y baseline de rendimiento; ejecutar `./scripts/bench.sh` tras cualquier cambio de inferencia o pipeline para detectar regresiones objetivamente.
 - `.agents/skills/v2-stage/SKILL.md`: flujo portable para dirigir una etapa V2, invocado explícitamente por el usuario.
 
 Antes de trabajar, leer este archivo, el plan de la versión y etapa asignadas y el código relacionado. Respetar las instrucciones explícitas del usuario. Resolver las contradicciones entre documentos antes de implementar el comportamiento afectado. No cambiar estados ni evidencia de V1 al desarrollar V2; la etapa V1-07 sigue en revisión hasta probar Mac Apple Silicon.

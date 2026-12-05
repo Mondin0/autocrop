@@ -78,34 +78,28 @@ class _FakeHTTPResponse:
 
 
 def test_f1_compose_defines_ollama_service_and_worker_env():
+    # V3-03 consolida el servicio visual local en `vlm` (ollama/ollama:latest + llama-server).
     doc = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     services = doc["services"]
-    assert "ollama" in services
-    ollama = services["ollama"]
-    assert ollama["image"] == "ollama/ollama:latest"
-    assert not ollama.get("ports")
-    assert ollama.get("network_mode") != "host"
-    env = ollama.get("environment", {})
+    assert "vlm" in services
+    vlm = services["vlm"]
+    assert vlm["image"] == "ollama/ollama:latest"
+    assert not vlm.get("ports")
+    assert vlm.get("network_mode") != "host"
+    env = vlm.get("environment", {})
     assert str(env.get("OLLAMA_NO_CLOUD")) == "1"
     assert "ollama-data" in doc.get("volumes", {})
-    assert any("ollama-data:/root/.ollama" in str(v) for v in ollama.get("volumes", []))
-    assert ollama.get("healthcheck", {}).get("test")
+    assert any("ollama-data:/root/.ollama" in str(v) for v in vlm.get("volumes", []))
+    assert vlm.get("healthcheck", {}).get("test")
 
-    assert "ollama-pull" in services
-    pull = services["ollama-pull"]
-    assert pull["image"] == "ollama/ollama:latest"
-    assert not pull.get("ports")
-    assert pull.get("network_mode") != "host"
-    assert pull.get("environment", {}).get("OLLAMA_HOST") == "http://ollama:11434"
-    assert pull.get("depends_on", {}).get("ollama", {}).get("condition") == "service_healthy"
-    assert pull.get("restart") == "on-failure"
-    entry = " ".join(str(x) for x in (pull.get("entrypoint") or []))
-    cmd = " ".join(str(x) for x in (pull.get("command") or []))
+    entry = " ".join(str(x) for x in (vlm.get("entrypoint") or []))
+    cmd = " ".join(str(x) for x in (vlm.get("command") or []))
     boot = f"{entry} {cmd}"
     assert "pull" in boot
     assert "lfm3-vl" in boot
 
     worker_env = services["worker"].get("environment", {})
+    assert "AUTOCROP_VLM_URLS" in worker_env
     assert "AUTOCROP_OLLAMA_URL" in worker_env
     assert "AUTOCROP_OLLAMA_MODEL" in worker_env
     assert "lfm3-vl" in str(worker_env["AUTOCROP_OLLAMA_MODEL"])

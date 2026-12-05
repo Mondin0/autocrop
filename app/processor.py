@@ -194,6 +194,15 @@ def _is_trivial_crop(image: Image.Image, crop: tuple[int, int, int, int]) -> boo
     return (crop_area / img_area) >= _TRIVIAL_CROP_COVERAGE
 
 
+def _copy_to_review(
+    image_path: pathlib.Path,
+    review_dir: pathlib.Path,
+    copy_review: bool,
+) -> None:
+    if copy_review:
+        shutil.copy2(image_path, review_dir / image_path.name)
+
+
 def _prepare_candidate(
     image_path: pathlib.Path,
     output_dir: pathlib.Path,
@@ -202,15 +211,19 @@ def _prepare_candidate(
     ratio: tuple[int, int] | None,
     margin: float,
     validator: object | None = None,
+    *,
+    copy_review: bool = True,
 ) -> tuple[str, ...]:
     """Run detection, selection, geometry and fast pre-filters on one file."""
     name = image_path.name
     try:
         with Image.open(image_path) as handle:
-            image = ImageOps.exif_transpose(handle).convert("RGB")
+            image = ImageOps.exif_transpose(handle)
+            if image.mode != "RGB":
+                image = image.convert("RGB")
             image.load()
     except Exception:
-        shutil.copy2(image_path, review_dir / name)
+        _copy_to_review(image_path, review_dir, copy_review)
         return ("done", "review", "unreadable",
                 {"boxes": [], "subject": None, "crop": None})
     detect_scene = getattr(detector, "detect_scene", None)
@@ -221,7 +234,7 @@ def _prepare_candidate(
         balls = []
     subject, reason = select_target(image, boxes)
     if reason in ("no_person", "ambiguous_subject"):
-        shutil.copy2(image_path, review_dir / name)
+        _copy_to_review(image_path, review_dir, copy_review)
         return ("done", "review", reason,
                 {"boxes": list(boxes), "subject": None, "crop": None})
     if ratio is not None:
@@ -232,7 +245,7 @@ def _prepare_candidate(
         effective = default_ratio(*image.size)
     crop = calculate_crop(image.width, image.height, subject, effective, margin)
     if crop is None:
-        shutil.copy2(image_path, review_dir / name)
+        _copy_to_review(image_path, review_dir, copy_review)
         return ("done", "review", "no_valid_crop",
                 {"boxes": list(boxes), "subject": subject, "crop": None})
     # ponytail: small or undetected people can still be cut; improve only with
@@ -244,11 +257,11 @@ def _prepare_candidate(
                 and top < crop[3] and bottom > crop[1]
                 and (left < crop[0] or top < crop[1]
                      or right > crop[2] or bottom > crop[3])):
-            shutil.copy2(image_path, review_dir / name)
+            _copy_to_review(image_path, review_dir, copy_review)
             return ("done", "review", "partial_person",
                     {"boxes": list(boxes), "subject": subject, "crop": crop})
     if _ball_outside_crop(balls, subject, crop):
-        shutil.copy2(image_path, review_dir / name)
+        _copy_to_review(image_path, review_dir, copy_review)
         return ("done", "review", "ball_outside_crop",
                 {"boxes": list(boxes), "subject": subject, "crop": crop})
     cropped = image.crop(crop)
@@ -270,6 +283,7 @@ def _validate_and_save(
     info: dict,
     validator: object,
     pass_crop_box: bool,
+    copy_review: bool = True,
 ) -> tuple[str, str, dict]:
     name = image_path.name
     try:
@@ -282,7 +296,7 @@ def _validate_and_save(
     except Exception:
         verdict, vlm_reason = ("unavailable", "")
     if verdict != "aceptable":
-        shutil.copy2(image_path, review_dir / name)
+        _copy_to_review(image_path, review_dir, copy_review)
         return ("review", _format_vlm_reason(verdict, vlm_reason), info)
     destination = output_dir / name
     cropped.save(destination, format="JPEG", quality=95)
@@ -299,17 +313,19 @@ def _execute(
     validator: object | None = None,
     *,
     pass_crop_box: bool | None = None,
+    copy_review: bool = True,
 ) -> tuple[str, str, dict]:
     """Run the full pipeline for one file; return (status, detail, info)."""
     prep = _prepare_candidate(
-        image_path, output_dir, review_dir, detector, ratio, margin, validator)
+        image_path, output_dir, review_dir, detector, ratio, margin, validator,
+        copy_review=copy_review)
     if prep[0] == "done":
         return (prep[1], prep[2], prep[3])  # type: ignore[return-value]
     _tag, image, cropped, crop, info = prep
     use_box = _accepts_crop_box(validator) if pass_crop_box is None else pass_crop_box
     return _validate_and_save(
         image_path, output_dir, review_dir, image, cropped, crop, info,
-        validator, use_box)
+        validator, use_box, copy_review=copy_review)
 
 
 def _record_outcome(
@@ -373,6 +389,8 @@ def process_folder(
     margin: float,
     on_progress: Callable[[dict[str, int | str | None]], None] | None = None,
     validator: object | None = None,
+    *,
+    copy_review: bool | None = None,
 ) -> dict[str, int]:
     """Process top-level JPEGs of ``input_dir``; never fail on one bad photo."""
     if on_progress is not None and not callable(on_progress):
@@ -387,6 +405,7 @@ def process_folder(
     if not input_dir.is_dir():
         raise NotADirectoryError(f"input is not a directory: {input_dir}")
     validate_folder_paths(input_dir, output_dir)
+    do_copy_review = True if copy_review is None else bool(copy_review)
     review_dir = output_dir / "review"
     log_path = output_dir / _REVIEW_LOG
     entries = sorted(input_dir.iterdir(), key=lambda p: p.name)
@@ -394,7 +413,8 @@ def process_folder(
              if entry.is_file() and entry.suffix.lower() in _JPEG_SUFFIXES]
     _reject_batch_destinations(batch, output_dir, review_dir, log_path)
     output_dir.mkdir(parents=True, exist_ok=True)
-    review_dir.mkdir(parents=True, exist_ok=True)
+    if do_copy_review:
+        review_dir.mkdir(parents=True, exist_ok=True)
     summary = {"processed": 0, "saved": 0, "review": 0, "skipped": 0}
     review_by_name: dict[str, str] = {}
     total = len(batch)
@@ -417,12 +437,13 @@ def process_folder(
             print(f"Processing {entry.name}")
             status, detail, info = _execute(
                 entry, output_dir, review_dir, detector, ratio, margin,
-                validator, pass_crop_box=pass_crop_box)
+                validator, pass_crop_box=pass_crop_box,
+                copy_review=do_copy_review)
             _record_outcome(
                 entry, status, detail, info, summary, review_by_name,
                 total, on_progress)
     else:
-        max_in_flight = vlm_workers * 2
+        max_in_flight = vlm_workers + 2
         pending: dict[concurrent.futures.Future, pathlib.Path] = {}
 
         def _drain(min_done: int) -> None:
@@ -456,7 +477,7 @@ def process_folder(
                 print(f"Processing {entry.name}")
                 prep = _prepare_candidate(
                     entry, output_dir, review_dir, detector, ratio, margin,
-                    validator)
+                    validator, copy_review=do_copy_review)
                 if prep[0] == "done":
                     _record_outcome(
                         entry, prep[1], prep[2], prep[3], summary,  # type: ignore[arg-type]
@@ -466,7 +487,7 @@ def process_folder(
                     fut = pool.submit(
                         _validate_and_save,
                         entry, output_dir, review_dir, image, cropped, crop,
-                        info, validator, pass_crop_box,
+                        info, validator, pass_crop_box, do_copy_review,
                     )
                     pending[fut] = entry
             _drain(1)

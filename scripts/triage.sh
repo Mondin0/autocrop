@@ -14,8 +14,7 @@ CONTAINERS=(
   autocrop-api
   autocrop-worker
   autocrop-frontend
-  autocrop-ollama
-  autocrop-ollama-pull
+  autocrop-vlm
   autocrop-redis
   autocrop-rustfs
 )
@@ -50,10 +49,3 @@ for name in "${CONTAINERS[@]}"; do
     printf '  %s: sin errores detectados en las ultimas %s lineas\n' "$name" "$TAIL_LINES"
   fi
 done
-
-printf '\n[3] Ultima salida de autocrop-ollama-pull\n'
-if docker inspect autocrop-ollama-pull >/dev/null 2>&1; then
-  docker logs --tail 20 autocrop-ollama-pull 2>&1 | sed 's/^/  /'
-else
-  printf '  (autocrop-ollama-pull no existe)\n'
-fi

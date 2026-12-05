@@ -54,6 +54,8 @@ services:
     command: ["python", "-m", "app.worker"]
     working_dir: /app
     user: "${AUTOCROP_UID:-1000}:${AUTOCROP_GID:-1000}"
+    tmpfs:
+      - /tmp:size=${AUTOCROP_WORKER_TMPFS_SIZE:-16G},mode=1777
     environment:
       HOME: /tmp/home
       XDG_CONFIG_HOME: /tmp/home/.config
@@ -64,7 +66,8 @@ services:
       AUTOCROP_S3_BUCKET: "${AUTOCROP_S3_BUCKET:-autocrop}"
       AUTOCROP_S3_ACCESS_KEY: "${AUTOCROP_S3_ACCESS_KEY:-autocrop-local}"
       AUTOCROP_S3_SECRET_KEY: "${AUTOCROP_S3_SECRET_KEY:-autocrop-local-secret-01}"
-      AUTOCROP_OLLAMA_URL: "${AUTOCROP_OLLAMA_URL:-http://ollama:11434}"
+      AUTOCROP_VLM_URLS: "${AUTOCROP_VLM_URLS:-http://vlm:8081,http://vlm:8082,http://vlm:8083,http://vlm:8084,http://vlm:8085,http://vlm:8086,http://vlm:8087,http://vlm:8088}"
+      AUTOCROP_OLLAMA_URL: "${AUTOCROP_OLLAMA_URL:-}"
       AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
       AUTOCROP_OLLAMA_TIMEOUT: "${AUTOCROP_OLLAMA_TIMEOUT:-60}"
       AUTOCROP_OLLAMA_PARALLEL: "${AUTOCROP_OLLAMA_PARALLEL:-2}"
@@ -121,32 +124,154 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
-  ollama:
+  vlm:
     image: ollama/ollama:latest
-    container_name: autocrop-ollama
+    container_name: autocrop-vlm
     environment:
       OLLAMA_NO_CLOUD: "1"
-      OLLAMA_NUM_PARALLEL: "${AUTOCROP_OLLAMA_PARALLEL:-2}"
-      OLLAMA_MAX_LOADED_MODELS: "1"
+      AUTOCROP_OLLAMA_MODEL: "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
+      AUTOCROP_VLM_REPLICAS: "${AUTOCROP_VLM_REPLICAS:-8}"
+      AUTOCROP_VLM_PORT_START: "${AUTOCROP_VLM_PORT_START:-8081}"
+      AUTOCROP_VLM_AVX2: "${AUTOCROP_VLM_AVX2:-1}"
     volumes:
       - ollama-data:/root/.ollama
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        MODEL="$${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"
+        REPLICAS="$${AUTOCROP_VLM_REPLICAS:-8}"
+        PORT_START="$${AUTOCROP_VLM_PORT_START:-8081}"
+        AVX2="$${AUTOCROP_VLM_AVX2:-1}"
+        MODELS_DIR="/root/.ollama/models"
+        CACHE_DIR="/root/.ollama/vlm-cache"
+
+        if [[ "$$MODEL" == *:* ]]; then
+          M_NAME="$${MODEL%%:*}"
+          M_TAG="$${MODEL#*:}"
+        else
+          M_NAME="$$MODEL"
+          M_TAG="latest"
+        fi
+        [[ "$$M_NAME" == */* ]] || M_NAME="library/$$M_NAME"
+        MANIFEST="$$MODELS_DIR/manifests/registry.ollama.ai/$$M_NAME/$$M_TAG"
+
+        if [ ! -f "$$MANIFEST" ]; then
+          echo "[vlm] pulling $$MODEL into ollama-data..."
+          OLLAMA_HOST=127.0.0.1:11434 ollama serve >/tmp/ollama-init.log 2>&1 &
+          INIT_PID=$$!
+          for _ in $$(seq 1 60); do
+            OLLAMA_HOST=127.0.0.1:11434 ollama list >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          OLLAMA_HOST=127.0.0.1:11434 ollama pull "$$MODEL"
+          kill "$$INIT_PID" 2>/dev/null || true
+          wait "$$INIT_PID" 2>/dev/null || true
+        fi
+
+        MODEL_SHA="$$(perl -0777 -ne 'if (/"mediaType"\s*:\s*"application\/vnd\.ollama\.image\.model"[^}]*?"digest"\s*:\s*"sha256:([a-f0-9]+)"/s) { print $$1 }' "$$MANIFEST")"
+        PROJ_SHA="$$(perl -0777 -ne 'if (/"mediaType"\s*:\s*"application\/vnd\.ollama\.image\.projector"[^}]*?"digest"\s*:\s*"sha256:([a-f0-9]+)"/s) { print $$1 }' "$$MANIFEST")"
+        MODEL_BLOB="$$MODELS_DIR/blobs/sha256-$$MODEL_SHA"
+        PROJ_BLOB="$$MODELS_DIR/blobs/sha256-$$PROJ_SHA"
+        [ -f "$$MODEL_BLOB" ] || { echo "[vlm] missing model blob: $$MODEL_BLOB" >&2; exit 1; }
+        [ -f "$$PROJ_BLOB" ] || { echo "[vlm] missing projector blob: $$PROJ_BLOB" >&2; exit 1; }
+
+        mkdir -p "$$CACHE_DIR"
+        MMPROJ_F32="$$CACHE_DIR/mmproj-$${PROJ_SHA}-F32.gguf"
+        if [ ! -f "$$MMPROJ_F32" ]; then
+          echo "[vlm] converting mmproj to lossless F32..."
+          TMP_F32="$${MMPROJ_F32}.tmp.$$$$"
+          LD_LIBRARY_PATH=/usr/lib/ollama /usr/lib/ollama/llama-quantize "$$PROJ_BLOB" "$$TMP_F32" F32
+          mv -f "$$TMP_F32" "$$MMPROJ_F32"
+        fi
+
+        LIB_DIR="/usr/lib/ollama"
+        if [ "$$AVX2" = "1" ]; then
+          LIB_DIR="/tmp/vlm-libs"
+          rm -rf "$$LIB_DIR"
+          cp -a /usr/lib/ollama "$$LIB_DIR"
+          rm -f "$$LIB_DIR"/libggml-cpu-skylakex.so \
+                "$$LIB_DIR"/libggml-cpu-cannonlake.so \
+                "$$LIB_DIR"/libggml-cpu-cascadelake.so \
+                "$$LIB_DIR"/libggml-cpu-cooperlake.so \
+                "$$LIB_DIR"/libggml-cpu-icelake.so \
+                "$$LIB_DIR"/libggml-cpu-sapphirerapids.so \
+                "$$LIB_DIR"/libggml-cpu-zen4.so
+        fi
+
+        declare -A SEEN_SIB=()
+        CORE_GROUPS=()
+        for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
+          [ -r "$$f" ] || continue
+          grp="$$(cat "$$f")"
+          if [ -z "$${SEEN_SIB[$$grp]+x}" ]; then
+            SEEN_SIB["$$grp"]=1
+            CORE_GROUPS+=("$$grp")
+          fi
+        done
+        if [ "$${#CORE_GROUPS[@]}" -eq 0 ]; then
+          CORE_GROUPS=("0-$$(( $$(nproc) - 1 ))")
+        fi
+        NCORES="$${#CORE_GROUPS[@]}"
+
+        PIDS=()
+        cleanup() {
+          for pid in "$${PIDS[@]}"; do
+            kill "$$pid" 2>/dev/null || true
+          done
+          wait 2>/dev/null || true
+        }
+        trap cleanup TERM INT EXIT
+
+        for ((i=0; i<REPLICAS; i++)); do
+          port="$$((PORT_START + i))"
+          per="$$((NCORES / REPLICAS))"
+          if [ "$$per" -ge 1 ]; then
+            start="$$((i * per))"
+            cpuset=""
+            for ((k=0; k<per; k++)); do
+              g="$${CORE_GROUPS[$$((start + k))]}"
+              cpuset="$${cpuset:+$$cpuset,}$$g"
+            done
+            t_dec="$$((per == 1 ? 2 : per))"
+            t_bat="$$((per * 2))"
+          else
+            cpuset="$${CORE_GROUPS[$$((i % NCORES))]}"
+            t_dec=1
+            t_bat=2
+          fi
+          echo "[vlm] starting replica $$((i+1))/$$REPLICAS on :$$port cpuset=$$cpuset t=$$t_dec tb=$$t_bat"
+          LD_LIBRARY_PATH="$$LIB_DIR" taskset -c "$$cpuset" "$$LIB_DIR/llama-server" \
+            --model "$$MODEL_BLOB" \
+            --mmproj "$$MMPROJ_F32" \
+            --host 0.0.0.0 --port "$$port" \
+            --ctx-size 1024 --parallel 1 \
+            -fa on -b 512 -ub 512 --load-mode none \
+            --no-webui --offline \
+            -t "$$t_dec" -tb "$$t_bat" &
+          PIDS+=("$$!")
+        done
+
+        wait -n
+        echo "[vlm] a replica exited unexpectedly; stopping container" >&2
+        exit 1
     healthcheck:
-      test: ["CMD", "ollama", "list"]
-      interval: 30s
+      test:
+        - CMD-SHELL
+        - >-
+          bash -c 'n=$${AUTOCROP_VLM_REPLICAS:-8}; s=$${AUTOCROP_VLM_PORT_START:-8081};
+          for ((i=0; i<n; i++)); do
+            p=$$((s+i));
+            exec 3<>/dev/tcp/127.0.0.1/$$p || exit 1;
+            printf "GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3;
+            grep -q "200 OK" <&3 || exit 1;
+            exec 3>&-;
+          done'
+      interval: 15s
       timeout: 5s
-      retries: 10
-      start_period: 10s
+      retries: 20
+      start_period: 30s
       start_interval: 3s
-  ollama-pull:
-    image: ollama/ollama:latest
-    container_name: autocrop-ollama-pull
-    environment:
-      OLLAMA_HOST: "http://ollama:11434"
-    entrypoint: ["/bin/ollama", "pull", "${AUTOCROP_OLLAMA_MODEL:-lfm3-vl}"]
-    depends_on:
-      ollama:
-        condition: service_healthy
-    restart: on-failure
 volumes:
   redis-data:
   rustfs-data:

@@ -238,7 +238,7 @@ def process_archive(
                              "saved": 0, "review": 0})
             summary = process_folder(
                 in_dir, out_dir, detector, ratio, margin, on_progress,
-                validator=validator)
+                validator=validator, copy_review=False)
 
             photo_names = sorted(info.filename for info in candidates)
             entries: dict[str, pathlib.Path | bytes] = {}

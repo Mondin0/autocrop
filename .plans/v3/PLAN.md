@@ -45,6 +45,10 @@ los errores ni se presupone que haya pelota o una única persona importante.
 2. [Validación visual local con Ollama (`lfm3-vl`)](02-validacion-ollama-lfm3/plan.md):
    servicio `ollama` con descarga automática en `compose.yaml` y validación
    síncrona fail-safe post-recorte en el flujo de Autocrop.
+3. [Aceleración de inferencia CPU sin pérdida de calidad](03-aceleracion-inferencia-cpu/plan.md):
+   contenedor único `vlm` con 8 réplicas `llama-server` pineadas por core
+   (`mmproj` F32 lossless, AVX2, caché de system prompt), pool en
+   `app/validator.py`, `tmpfs` en `worker` y reducción de copias Pillow/I/O.
 
 La integración es una decisión posterior, no una etapa ya aprobada. Se
 definirá su contrato cuando el usuario lo solicite y tras examinar la evidencia.
